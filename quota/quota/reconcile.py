@@ -36,10 +36,12 @@ def compute_reconciliation() -> dict[str, Any]:
                    s.quota_limit,
                    s.used_amount   AS stored_used,
                    s.reserved_amount AS stored_reserved,
-                   COALESCE((SELECT SUM(r.amount) FROM request_log r
+                   COALESCE(las.used_amount, 0)
+                     + COALESCE((SELECT SUM(r.amount) FROM request_log r
                               WHERE r.space_id = s.space_id AND r.action = 'writeoff'
                                 AND r.status = 'accepted'), 0) AS calc_used,
-                   COALESCE((SELECT SUM(r.amount) FROM request_log r
+                   COALESCE(las.reserved_amount, 0)
+                     + COALESCE((SELECT SUM(r.amount) FROM request_log r
                               WHERE r.space_id = s.space_id AND r.action = 'reserve'
                                 AND r.status = 'accepted'), 0)
                    - COALESCE((SELECT SUM(r.lock_amount) FROM request_log r
@@ -53,13 +55,18 @@ def compute_reconciliation() -> dict[str, Any]:
                        AS session_reserved,
                    COALESCE((SELECT SUM(sess.used_amount) FROM sessions sess
                               WHERE sess.space_id = s.space_id AND sess.status = 'written_off'), 0)
-                       AS session_used
+                       + COALESCE(las.used_amount, 0) AS session_used
             FROM space_quota s
+            LEFT JOIN ledger_archive_summary las ON las.space_id = s.space_id
             ORDER BY s.space_id
             """
         ).fetchall()
 
         # ---- 方式二：按流水号顺序重放状态机 ----
+        # 初始态取归档聚合（已裁剪流水的净效果），再重放现存 accepted 流水
+        archived = conn.execute(
+            "SELECT space_id, used_amount, reserved_amount FROM ledger_archive_summary"
+        ).fetchall()
         events = conn.execute(
             """
             SELECT seq, space_id, session_id, action, amount, lock_amount, status
@@ -73,7 +80,11 @@ def compute_reconciliation() -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             db.reset_conn()
         raise
-    replay_bal: dict[str, dict[str, int]] = {}
+    replay_bal: dict[str, dict[str, int]] = {
+        r["space_id"]: {"used": int(r["used_amount"]),
+                        "reserved": int(r["reserved_amount"])}
+        for r in archived
+    }
     replay_sess: dict[str, dict[str, dict[str, int | str]]] = {}
     for ev in events:
         sp = ev["space_id"]

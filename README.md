@@ -143,6 +143,64 @@ curl -s -X POST http://localhost:8080/api/reconcile
 状态机冲突（如回退进行中再切新）返回 `409 MIGRATION_CONFLICT`；重复触发返回
 `action=noop/already_in_progress`，幂等。
 
+## 旧账归档裁剪与 PGCOPY 验真回装
+
+持续入账下 `request_log` 与已结清会话不断累积，服务提供历史流水的**二进制裁剪与
+回装**：采用无 OID 的 PostgreSQL 二进制 COPY（PGCOPY），按 seq 升序编码 `request_log`
+自 `seq` 至 `reason` 的**前十列**（魔数 `PGCOPY\n\377\r\n\0` + flags/扩展区双 0；
+列数与字段长度前缀小端、int8 载荷大端、文本为 UTF-8；文件尾以 int16=-1 结束）。
+
+### 裁剪规则（`POST /api/archive/trim`，body `{"cutoff_seq": N}`）
+
+- 截止号范围内存在 `queued` 流水 → **拒绝裁剪并回报该流水号**
+  （`409 QUEUED_IN_RANGE`，`conflict_seq` 为最小未入账号）；
+- 只导出并裁掉截止号内**已结清会话的成套记录**（reserve+writeoff/release 及同会话
+  拒绝流水）与**孤立拒绝流水**；未结清会话（`sessions.status='reserved'`）及其预占、
+  落在截止号之外的同会话流水一律保留（部分裁剪不成套绝不拆会话）；
+- 已裁请求号写入 `request_tombstone` 墓碑：**同请求号重试仍返回原 seq、原队列，
+  且绝不重新入队**；
+- 每空间聚合写入 `ledger_archive_summary`，作为对账与按序重放的初始态；
+  终态会话行随成套记录删除，**空间余额永不修改**。
+- 默认返回二进制文件流下载；加 `?download=0` 返回 JSON（含 `data_base64` 与统计）。
+
+### 回装规则（`POST /api/archive/restore`）
+
+支持三种载体：`application/octet-stream` 原样二进制上传、JSON `{"sample":"名称"}`
+选择内置样本、JSON `{"data_base64":"..."}`。流程为「单遍流式验真 → TEMP 暂存表
+冲突联查 → 单事务回装」：
+
+- 格式畸形（坏魔数/坏头、字段越界/虚报超长、列数或 UTF-8 非法、断尾、缺结束标、
+  尾随字节）返回 `400 BAD_PGCOPY` 并带**字节偏移 `offset`**；
+- 预占结算失配（结算缺预占、多笔预占/结算、`lock_amount` 与预占 R 不符）、
+  seq 非升序、包内重复等返回 `400` 及原因与冲突号；
+- 与现存 `request_log`/墓碑/会话冲突返回 `409` 及**冲突号 `conflict_seq`**；
+- 任何失败整体回滚，**服务存活且账本不变**；解析内存不随行数或声明长度增长
+  （声明长度先做边界校验，巨字段/虚报长度即时拒绝）；
+- 合法包回装后记录恢复可查、终态会话重建、墓碑撤销、序列校准到高于现存最大 seq；
+  **整包重复回装幂等**（已存在且一致的行跳过，0 行变更即 no-op）。
+
+### 内置样本与状态查询
+
+`quota/quota/samples/` 随镜像发布 1 个合法包与 11 个坏包（由
+`scripts/gen_archive_samples.py` 生成）：
+
+```bash
+curl -s http://localhost:8080/api/archive                 # 墓碑/归档聚合/最近操作/样本列表
+curl -s http://localhost:8080/api/archive/samples | jq    # 样本清单
+# 裁剪并下载
+curl -s -X POST http://localhost:8080/api/archive/trim \
+  -H 'Content-Type: application/json' -d '{"cutoff_seq":36}' -o arc-36.pgcopy
+# 上传回装
+curl -s -X POST http://localhost:8080/api/archive/restore \
+  -H 'Content-Type: application/octet-stream' --data-binary @arc-36.pgcopy
+# 选用内置坏样本（返回字节偏移，账本不变）
+curl -s -X POST http://localhost:8080/api/archive/restore \
+  -H 'Content-Type: application/json' -d '{"sample":"bad_truncated.pgcopy"}'
+```
+
+网页控制台「🗄️ 旧账归档裁剪 / PGCOPY 验真回装」面板支持输入截止号裁剪下载、
+下拉选择样本或选择本地 `.pgcopy` 上传回装，并展示每空间归档聚合与操作审计。
+
 ## 网页控制台
 
 `http://localhost:8080/` 单文件零依赖页面，提供：
@@ -180,12 +238,22 @@ python3 -m venv .venv && .venv/bin/pip install 'psycopg[binary]' pgserver
 # 结果：scenario 59/59 通过、浸泡 0 HTTP 错误/0 幂等不一致、最终 diff=0 failed=0
 ```
 
+无 Redis 环境下可改用内存队列跑两套等价验证（内嵌 PostgreSQL + 真实服务进程）：
+
+```bash
+python3 -I scripts/local_regression_e2e.py   # 切流/入账/幂等/对账回归
+python3 -I scripts/local_archive_e2e.py      # 归档裁剪/坏包拒绝/回装幂等/并发零失败
+# 重新生成内置样本（合法包 + 11 类坏包）
+python3 scripts/gen_archive_samples.py
+```
+
 ## 目录结构
 
 ```
 docker-compose.yml          # 五容器编排
-db/init/01_schema.sql       # 表/序列/约束/触发器
+db/init/01_schema.sql       # 表/序列/约束/触发器（含归档三表）
 db/init/02_seed.sql         # 预置配额 + 36 条历史流水 + 历史会话 + 余额重算
+db/init/03_archive_migration.sql  # 老库幂等迁移：归档设施补建
 quota/Dockerfile            # 配额服务镜像
 quota/requirements.txt      # 仅 psycopg[binary]（RESP 为标准库自研）
 quota/quota/
@@ -195,22 +263,30 @@ quota/quota/
   accounting.py             # 预占/核销/释放规则与行锁
   worker.py                 # 双队列每空间 seq 闸门有序调度、重试/死信/恢复
   migration.py              # 切流状态机、排空归零监控、队列启停
-  reconcile.py              # 聚合 + 顺序重放 + 会话表三方对账
+  reconcile.py              # 聚合 + 顺序重放 + 会话表三方对账（含归档初始态）
+  pgcopy.py                 # 无 OID PGCOPY 二进制流式编解码（常量内存、偏移报错）
+  archive.py                # 裁剪成套性/墓碑/归档聚合 + 验真回装/冲突联查/幂等
   dockerctl.py              # docker.sock 尽力启停 MQ 容器
-  service.py                # 受理/幂等/查询/状态聚合
-  server.py                 stdlib HTTP API + 静态网页
-  web/index.html            # 切流控制台（单文件）
+  service.py                # 受理/幂等/墓碑重试/查询/状态聚合/归档入口
+  server.py                 stdlib HTTP API + 静态网页 + 二进制上传下载
+  samples/*.pgcopy          # 1 合法 + 11 坏包内置验真样本
+  web/index.html            # 切流 + 归档回装控制台（单文件）
   main.py                   # 入口
 clients/Dockerfile
 clients/client.py           # 并发负载生成器（标准库）
 clients/scenario.py         # 端到端验收剧本（59 项断言）
-scripts/local_e2e.py        # 无 Docker 本地全链路验证
+scripts/local_e2e.py        # 无 Docker 本地全链路验证（真实 Redis）
+scripts/local_archive_e2e.py    # 归档裁剪/验真回装全链路验证（内嵌 PG + 内存队列）
+scripts/local_regression_e2e.py # 既有切流/入账功能回归验证
+scripts/gen_archive_samples.py  # 重新生成内置 PGCOPY 样本
 ```
 
 ## 运维说明
 
-- 数据持久化在卷 `pg-data / mq-old-data / mq-new-data`；`docker compose down` 保留，
-  `docker compose down -v` 清空（重新初始化种子）。
+- 数据持久化在卷 `pg-data / mq-old-data / mq-new-data`；
+  `docker compose down` 保留，`docker compose down -v` 清空（重新初始化种子）。
+  归档墓碑与每空间归档聚合保存在数据库卷内；裁剪出的 PGCOPY 经 HTTP 流式下载，
+  由调用方自行留存，回装时再上传。
 - 迁移完成时服务会把被废弃队列标记 `stopped`；若挂载了 `/var/run/docker.sock`
   （compose 已默认挂载），还会执行 `docker stop quota-mq-<old|new>`。回退/再次切换前
   会自动 `docker start` 目标队列。无 socket 环境下降级为应用层下线，不影响正确性。

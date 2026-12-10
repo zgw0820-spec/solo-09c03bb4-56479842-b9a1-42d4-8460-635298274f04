@@ -6,7 +6,10 @@ import threading
 from datetime import datetime
 from typing import Any
 
+import psycopg
+
 from . import db, migration, reconcile
+from . import archive as archive_mod
 from .queue import MessageQueue, QueueUnavailable, encode_envelope
 
 log = logging.getLogger("quota.service")
@@ -131,38 +134,77 @@ class Service:
             raise ServiceError(400, "BAD_AMOUNT", "预占 reserve 的 amount 必须大于 0")
 
         with self.submit_lock:
-            with db.transaction() as conn:
-                # 路由行加锁：与切流翻转互斥，保证 queue 归属与切流线性一致
-                routing = conn.execute(
-                    "SELECT primary_queue FROM routing WHERE id=1 FOR UPDATE"
-                ).fetchone()
-                current_queue = routing["primary_queue"]
+            # 已裁剪请求号（墓碑）：重试仍回原流水号与原队列，绝不重新入队、不分配新号
+            tomb = archive_mod.find_tombstone(request_no)
+            if tomb is not None:
+                log.info("archived request_no=%s retry -> original seq=%s queue=%s (no re-enqueue)",
+                         request_no, tomb["seq"], tomb["queue_name"])
+                return {
+                    "ok": True,
+                    "seq": int(tomb["seq"]),
+                    "sequence_no": int(tomb["seq"]),
+                    "serial": int(tomb["seq"]),
+                    "request_no": request_no,
+                    "queue": tomb["queue_name"],
+                    "queue_name": tomb["queue_name"],
+                    "duplicate": True,
+                    "archived": True,
+                    "status": tomb["status"],
+                    "message": "该请求流水已归档裁剪，返回原流水号与原队列，不重新入队",
+                }
 
-                existing = conn.execute(
-                    "SELECT seq, queue_name, enqueued_at, status FROM request_log "
-                    "WHERE request_no=%s",
-                    (request_no,),
-                ).fetchone()
+            # 并发回装可能刚把高 seq 写回；对 seq 主键碰撞做有限重试（重新取号）。
+            for _seq_attempt in range(5):
+                try:
+                    with db.transaction() as conn:
+                        # 路由行加锁：与切流翻转互斥，保证 queue 归属与切流线性一致
+                        routing = conn.execute(
+                            "SELECT primary_queue FROM routing WHERE id=1 FOR UPDATE"
+                        ).fetchone()
+                        current_queue = routing["primary_queue"]
 
-                if existing is not None:
-                    # 同请求号重试：返回原流水号；已入队则绝不重复入队
-                    seq = int(existing["seq"])
-                    qname = existing["queue_name"]
-                    duplicate = True
-                    row_status = existing["status"]
-                    need_enqueue = existing["enqueued_at"] is None
-                else:
-                    seq = int(conn.execute("SELECT nextval('request_seq') AS s").fetchone()["s"])
-                    conn.execute(
-                        "INSERT INTO request_log "
-                        "(seq, request_no, space_id, session_id, action, amount, queue_name, status) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued')",
-                        (seq, request_no, space_id, session_id, action, amount, current_queue),
-                    )
-                    qname = current_queue
-                    duplicate = False
-                    row_status = "queued"
-                    need_enqueue = True
+                        existing = conn.execute(
+                            "SELECT seq, queue_name, enqueued_at, status FROM request_log "
+                            "WHERE request_no=%s",
+                            (request_no,),
+                        ).fetchone()
+
+                        if existing is not None:
+                            # 同请求号重试：返回原流水号；已入队则绝不重复入队
+                            seq = int(existing["seq"])
+                            qname = existing["queue_name"]
+                            duplicate = True
+                            row_status = existing["status"]
+                            need_enqueue = existing["enqueued_at"] is None
+                        else:
+                            seq = int(conn.execute(
+                                "SELECT nextval('request_seq') AS s").fetchone()["s"])
+                            conn.execute(
+                                "INSERT INTO request_log "
+                                "(seq, request_no, space_id, session_id, action, amount, "
+                                " queue_name, status) "
+                                "VALUES (%s,%s,%s,%s,%s,%s,%s,'queued')",
+                                (seq, request_no, space_id, session_id, action, amount,
+                                 current_queue),
+                            )
+                            qname = current_queue
+                            duplicate = False
+                            row_status = "queued"
+                            need_enqueue = True
+                    break
+                except psycopg.errors.UniqueViolation:
+                    # seq 与回装行碰撞：校准序列后重试取号
+                    log.warning("submit seq collision, recalibrate request_seq (attempt %s)",
+                                _seq_attempt + 1)
+                    with db.transaction() as c2:
+                        c2.execute(
+                            "SELECT setval('request_seq', GREATEST("
+                            "(SELECT last_value FROM request_seq), "
+                            "(SELECT COALESCE(max(seq), 0) FROM request_log)), true)"
+                        )
+            else:
+                raise ServiceError(503, "SEQ_RETRY_EXHAUSTED",
+                                   "流水号分配连续冲突，请用同一请求号稍后重试")
 
             # 事务已提交：投递到对应队列（仍持 submit_lock，保证入队序 == seq 序）
             if need_enqueue:
@@ -382,6 +424,25 @@ class Service:
 
     def rollback_to_old(self) -> dict[str, Any]:
         return migration.request_rollback_to_old(self.queues)
+
+    # ------------------------------------------------------------- 归档/回装
+    def archive_status(self) -> dict[str, Any]:
+        return archive_mod.archive_status()
+
+    def trim_archive(self, cutoff_seq: int) -> dict[str, Any]:
+        return archive_mod.trim_archive(cutoff_seq)
+
+    def restore_upload(self, stream: Any, total_len: int, source_name: str) -> dict[str, Any]:
+        return archive_mod.restore_archive(stream, total_len=total_len, source_name=source_name)
+
+    def restore_sample(self, name: str) -> dict[str, Any]:
+        return archive_mod.restore_sample(name)
+
+    def get_sample(self, name: str):
+        return archive_mod.sample_path(name)
+
+    def list_samples(self) -> list[dict[str, Any]]:
+        return archive_mod.list_samples()
 
     def set_queue_lifecycle(self, name: str, action: str) -> dict[str, Any]:
         if name not in ("old", "new"):

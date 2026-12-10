@@ -220,6 +220,66 @@
     </div>
   </section>
 
+  <!-- 旧账归档裁剪与验真回装 -->
+  <section class="section">
+    <div class="panel">
+      <h2>🗄️ 旧账归档裁剪 / PGCOPY 验真回装
+        <span class="muted" style="font-size:12px;font-weight:400">无 OID 二进制 COPY · 前十列 seq→reason · 按 seq 升序 · 常量内存解析</span>
+      </h2>
+      <div class="mig-grid">
+        <div>
+          <form class="query" id="trimForm" style="align-items:flex-end">
+            <label class="f">截止流水号 cutoff_seq
+              <input id="trimCutoff" type="number" min="1" placeholder="如 36" style="min-width:160px">
+            </label>
+            <button class="btn btn-primary" type="submit">⬇️ 导出并裁剪（下载 .pgcopy）</button>
+            <button class="btn btn-ghost" type="button" id="trimJsonBtn">仅裁剪（返回 base64 统计）</button>
+          </form>
+          <div class="footer-note" style="margin-top:10px">
+            范围内若存在 <span class="tag t-queued">queued</span> 流水将<b>拒绝裁剪并回报该号</b>；
+            只裁掉截止号内<b>已结清会话的成套记录</b>与孤立拒绝流水，
+            未结清会话及预占一律保留；已裁请求号重试仍回<b>原流水号、原队列</b>且不重入队。
+          </div>
+          <h2 style="margin-top:18px;font-size:14px">📥 回装（选内置样本或上传 .pgcopy）</h2>
+          <form class="query" id="restoreSampleForm" style="align-items:flex-end;margin-top:8px">
+            <label class="f">内置样本
+              <select id="sampleSelect" style="min-width:280px"></select>
+            </label>
+            <button class="btn btn-warn" type="submit">验真并回装该样本</button>
+          </form>
+          <form class="query" id="restoreUploadForm" style="align-items:flex-end;margin-top:10px">
+            <label class="f">上传本地 PGCOPY 文件
+              <input id="restoreFile" type="file" accept=".pgcopy,application/octet-stream" style="min-width:280px">
+            </label>
+            <button class="btn btn-warn" type="submit">上传回装</button>
+          </form>
+          <div class="footer-note" style="margin-top:10px">
+            格式畸形、预占结算失配或与现存记录冲突时，返回<b>字节偏移或冲突号及原因</b>，
+            服务存活且账本不变；合法包回装后记录恢复可查，重复回装幂等。
+          </div>
+          <div id="archiveResult" style="margin-top:12px"></div>
+        </div>
+        <div class="card" style="background:#0b1424">
+          <dl class="kv" id="archiveKv">
+            <dt>墓碑（已裁请求号）</dt><dd id="kvTomb">—</dd>
+            <dt>墓碑最大 seq</dt><dd id="kvTombMax">—</dd>
+            <dt>归档聚合空间数</dt><dd id="kvArchSpaces">—</dd>
+            <dt>最近操作</dt><dd id="kvArchOps" style="max-width:340px">—</dd>
+          </dl>
+          <div style="margin-top:10px">
+            <div class="muted" style="font-size:12px;margin-bottom:6px">每空间归档聚合（对账初始态）</div>
+            <div class="table-wrap" style="max-height:200px">
+              <table id="archiveSummaryTable">
+                <thead><tr><th>空间</th><th>已裁行数</th><th>归档已用</th><th>归档预占</th><th>max seq</th></tr></thead>
+                <tbody><tr><td colspan="5" class="muted" style="text-align:center">暂无归档</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- 查询 + 提交 -->
   <section class="section grid two-col">
     <div class="panel">
@@ -559,8 +619,132 @@ $('burstBtn').onclick = async () => {
   refreshState();
 };
 
+// ================= 旧账归档 / PGCOPY 回装 =================
+async function refreshArchive() {
+  try {
+    const a = await api('/api/archive');
+    $('kvTomb').textContent = fmtNum(a.tombstone_rows);
+    $('kvTombMax').textContent = fmtNum(a.tombstone_max_seq);
+    $('kvArchSpaces').textContent = fmtNum(a.summaries.length);
+    const tb = $('archiveSummaryTable').querySelector('tbody');
+    tb.innerHTML = (a.summaries||[]).length
+      ? a.summaries.map(s=>`<tr>
+          <td class="mono">${esc(s.space_id)}</td>
+          <td>${fmtNum(s.archived_rows)}</td>
+          <td>${fmtNum(s.used_amount)}</td>
+          <td>${fmtNum(s.reserved_amount)}</td>
+          <td class="mono">${fmtNum(s.max_seq)}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted" style="text-align:center">暂无归档</td></tr>';
+    $('kvArchOps').innerHTML = (a.recent_operations||[]).slice(0,6).map(o=>
+      `<div style="padding:2px 0;border-bottom:1px dashed var(--line)">
+        <b>${esc(o.kind)}</b> ${o.cutoff_seq?('截止 '+fmtNum(o.cutoff_seq)):''}
+        <span class="muted">导出 ${fmtNum(o.rows_exported)} / 回装 ${fmtNum(o.rows_restored)}</span>
+        <div class="muted" style="font-size:11px">${esc(o.detail||'')}</div></div>`).join('')
+      || '<span class="muted">暂无</span>';
+    // 样本下拉（合并服务端样本列表，避免重复）
+    const sel = $('sampleSelect');
+    const cur = sel.value;
+    const names = new Set((a.samples||[]).map(s=>s.name));
+    sel.innerHTML = [...names].sort().map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('')
+      || '<option value="">（无可用样本）</option>';
+    if ([...names].includes(cur)) sel.value = cur;
+    return a;
+  } catch(e) { /* 归档接口异常不影响主控制台 */ return null; }
+}
+
+function renderArchiveResult(html, kind='ok') {
+  const box = $('archiveResult');
+  box.innerHTML = `<div class="toast ${kind}" style="position:static;max-width:none">${html}</div>`;
+}
+
+$('trimForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const cutoff = parseInt($('trimCutoff').value, 10);
+  if (!cutoff || cutoff <= 0) { toast('请输入正整数截止流水号', 'err'); return; }
+  try {
+    const r = await fetch('/api/archive/trim', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({cutoff_seq: cutoff})
+    });
+    if (!r.ok) {
+      const err = await r.json().catch(()=>({}));
+      const extra = err.offset!=null ? `（字节偏移 ${err.offset}）`
+                    : err.conflict_seq!=null ? `（冲突号 seq=${err.conflict_seq}）` : '';
+      renderArchiveResult(`❌ 裁剪被拒：${esc(err.error||('HTTP '+r.status))} ${esc(extra)}`, 'err');
+      return;
+    }
+    const blob = await r.blob();
+    const fname = (r.headers.get('Content-Disposition')||'').match(/filename="?([^"]+)"?/)?.[1]
+                  || `archive-cutoff-${cutoff}.pgcopy`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href=url; a.download=fname; a.click();
+    URL.revokeObjectURL(url);
+    renderArchiveResult(`✅ 裁剪成功并已下载 <b>${esc(fname)}</b>（${fmtNum(blob.size)} 字节）`);
+    await refreshState(); await refreshArchive();
+  } catch(err) { renderArchiveResult('❌ '+esc(err.message), 'err'); }
+});
+
+$('trimJsonBtn').onclick = async () => {
+  const cutoff = parseInt($('trimCutoff').value, 10);
+  if (!cutoff || cutoff <= 0) { toast('请输入正整数截止流水号', 'err'); return; }
+  try {
+    const d = await api('/api/archive/trim?download=0', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({cutoff_seq: cutoff})
+    });
+    renderArchiveResult(`✅ 已裁剪 ${fmtNum(d.rows_exported)} 行（seq ${d.seq_min}..${d.seq_max}，`
+      + `${fmtNum(d.size_bytes)} 字节，base64 长度 ${d.data_base64.length}）`);
+    await refreshState(); await refreshArchive();
+  } catch(e) {
+    const extra = e.conflict_seq!=null ? `（冲突号 seq=${e.conflict_seq}）` : '';
+    renderArchiveResult('❌ 裁剪被拒：'+esc(e.message)+' '+esc(extra), 'err');
+  }
+};
+
+$('restoreSampleForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const sample = $('sampleSelect').value;
+  if (!sample) { toast('请选择样本', 'err'); return; }
+  try {
+    const d = await api('/api/archive/restore', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({sample})
+    });
+    renderArchiveResult(`✅ 样本 <b>${esc(sample)}</b> 回装完成：包内 ${fmtNum(d.rows_in_package)} 行，`
+      + `已存在 ${fmtNum(d.already_present)}，实际回装 ${fmtNum(d.rows_restored)}`
+      + (d.idempotent?'（幂等 no-op）':''));
+    await refreshState(); await refreshArchive();
+  } catch(err) {
+    const extra = err.offset!=null ? `字节偏移 ${err.offset}`
+                  : err.conflict_seq!=null ? `冲突号 seq=${err.conflict_seq}` : '';
+    renderArchiveResult('❌ 回装失败：'+esc(err.message)+(extra?'（'+extra+'）':''), 'err');
+  }
+});
+
+$('restoreUploadForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = $('restoreFile').files[0];
+  if (!f) { toast('请选择 .pgcopy 文件', 'err'); return; }
+  try {
+    const r = await fetch('/api/archive/restore?name='+encodeURIComponent(f.name), {
+      method:'POST', headers:{'Content-Type':'application/octet-stream'}, body: f
+    });
+    const d = await r.json().catch(()=>({}));
+    if (!r.ok || d.ok === false) {
+      const extra = d.offset!=null ? `（字节偏移 ${d.offset}）`
+                    : d.conflict_seq!=null ? `（冲突号 seq=${d.conflict_seq}）` : '';
+      renderArchiveResult('❌ 回装失败：'+esc(d.error||('HTTP '+r.status))+' '+esc(extra), 'err');
+      return;
+    }
+    renderArchiveResult(`✅ 文件 <b>${esc(f.name)}</b> 回装完成：实际回装 ${fmtNum(d.rows_restored)} 行`
+      + (d.idempotent?'（幂等 no-op）':''));
+    await refreshState(); await refreshArchive();
+  } catch(err) { renderArchiveResult('❌ '+esc(err.message), 'err'); }
+});
+
 let timer = setInterval(()=>{ if($('autoRefresh').checked) refreshState(); }, 1000);
 refreshState();
+refreshArchive();
 </script>
 </body>
 </html>
